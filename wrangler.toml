@@ -1,0 +1,15 @@
+name = "nguyenbang-key"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+[[d1_databases]]
+binding = "DB"
+database_name = "auto-key-db"
+database_id = "THAY_DATABASE_ID"
+[vars]
+DEMO_MODE = "false"
+LICENSE_HOURS = "24"
+GITHUB_ORIGIN = "https://bokoten09.github.io"
