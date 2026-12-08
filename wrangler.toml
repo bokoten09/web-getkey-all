@@ -7,8 +7,8 @@ binding = "ASSETS"
 run_worker_first = true
 [[d1_databases]]
 binding = "DB"
-database_name = "auto-key-db"
-database_id = "THAY_DATABASE_ID"
+database_name = "web-key-all"
+database_id = "cd8bc008-2d45-4a1a-8832-4f59a1809255"
 [vars]
 DEMO_MODE = "false"
 LICENSE_HOURS = "24"
