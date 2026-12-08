@@ -21,17 +21,40 @@ async function issue(e,id,p){
  }
  throw Error('KEY_GENERATION_RETRY');
 }
-// Adapter contract: an authorized bridge for each provider must return {url} and send a verified server-to-server callback. No browser redirect is treated as proof.
-async function createLink(e,p,id,returnUrl,callbackUrl){const endpoint=e['PROVIDER_'+p+'_URL'],token=e['PROVIDER_'+p+'_TOKEN'];const r=await fetch(endpoint,{method:'POST',redirect:'error',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify({session_id:id,return_url:returnUrl,callback_url:callbackUrl}),signal:AbortSignal.timeout(8000)});if(!r.ok)throw Error('provider');const d=await r.json();const u=new URL(d.url);if(u.protocol!=='https:')throw Error('url');return u.href;}
+// A return token proves possession of the destination URL, not ad completion.
+const providersConfig = {
+  1: {endpoint:'https://manager.gtraffic.io/api/cong-khai/tao-lien-ket', domain:'https://gtraffic.io/'},
+  2: {endpoint:'https://manager.trafficso1.com/api/cong-khai/tao-lien-ket', domain:'https://trafficso1.com/'}
+};
+async function returnProof(owner,id,provider){
+ const k=await crypto.subtle.importKey('raw',new TextEncoder().encode(owner),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ return Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',k,new TextEncoder().encode('return-v1:'+id+':'+provider))),x=>x.toString(16).padStart(2,'0')).join('');
+}
+async function createLink(e,p,id,returnUrl){
+ const config=providersConfig[p], token=e['PROVIDER_'+p+'_TOKEN'];
+ const endpoint=new URL(config.endpoint);endpoint.searchParams.set('apikey',token);endpoint.searchParams.set('url',returnUrl);
+ const r=await fetch(endpoint,{method:'GET',redirect:'error',signal:AbortSignal.timeout(8000)});
+ if(!r.ok)throw Error('provider');const d=await r.json();
+ if(typeof d.id!=='string'||! /^[a-zA-Z0-9_-]{1,128}$/.test(d.id))throw Error('provider_response');
+ return new URL(d.id,config.domain).href;
+}
 const app = {async fetch(r,e){try{const u=new URL(r.url),p=u.pathname,m=r.method,t=Date.now();
 if(!p.startsWith('/api/'))return e.ASSETS.fetch(r);
 if(p==='/api/health'&&m==='GET'){await e.DB.prepare('SELECT 1').first();return json({ok:true,demo:e.DEMO_MODE==='true'});}
 if(p==='/api/start'&&m==='POST'){
  if(r.headers.get('Origin')!==u.origin)return fail('ORIGIN',403);
- const owner=cookie(r)||rand(),oh=await hash(owner);let providers=[1,2,3].filter(i=>e['PROVIDER_'+i+'_URL']&&e['PROVIDER_'+i+'_TOKEN']&&e['CALLBACK_'+i+'_SECRET']);if(e.DEMO_MODE==='true')providers=['demo'];
+ const owner=cookie(r)||rand(),oh=await hash(owner);let providers=Object.keys(providersConfig).filter(i=>e['PROVIDER_'+i+'_TOKEN']);if(e.DEMO_MODE==='true')providers=['demo'];
  if(!providers.length)return fail('NO_PROVIDER_CONFIGURED',503);
- while(providers.length){const i=providers.splice(Math.floor(Math.random()*providers.length),1)[0],id=rand();await e.DB.prepare('INSERT INTO sessions(id,owner,provider,created,deadline) VALUES(?,?,?,?,?)').bind(id,oh,String(i),t,t+1800000).run();const back=u.origin+'/?id='+id;try{const link=i==='demo'?back+'&demo=1':await createLink(e,i,id,back,u.origin+'/api/callback/'+i);return json({ok:true,url:link},200,{'Set-Cookie':`owner=${owner}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000`});}catch{await e.DB.prepare("UPDATE sessions SET state='failed',revoked=1 WHERE id=? AND state='pending'").bind(id).run();}}
+ while(providers.length){const i=providers.splice(Math.floor(Math.random()*providers.length),1)[0],id=rand();await e.DB.prepare('INSERT INTO sessions(id,owner,provider,created,deadline) VALUES(?,?,?,?,?)').bind(id,oh,String(i),t,t+1800000).run();const back=u.origin+'/?id='+id;try{const link=i==='demo'?back+'&demo=1':await createLink(e,i,id,u.origin+'/api/return?id='+id+'&proof='+await returnProof(owner,id,i));return json({ok:true,url:link},200,{'Set-Cookie':`owner=${owner}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000`});}catch{await e.DB.prepare("UPDATE sessions SET state='failed',revoked=1 WHERE id=? AND state='pending'").bind(id).run();}}
  return fail('PROVIDERS_UNAVAILABLE',503);}
+if(p==='/api/return'&&m==='GET'){
+ const id=u.searchParams.get('id')||'',proof=u.searchParams.get('proof')||'',owner=cookie(r);
+ if(!/^[a-f0-9]{48}$/.test(id)||!owner||! /^[a-f0-9]{64}$/.test(proof))return fail('INVALID_RETURN',403);
+ const s=await row(e,id);
+ if(!s||!providersConfig[s.provider]||!await eq(s.owner,await hash(owner))||!await eq(proof,await returnProof(owner,id,s.provider)))return fail('INVALID_RETURN',403);
+ if(!s.revoked&&s.state==='pending'&&s.deadline>Date.now())await issue(e,id,s.provider);
+ return new Response(null,{status:303,headers:{Location:u.origin+'/?id='+id,'Cache-Control':'no-store','Referrer-Policy':'no-referrer'}});
+}
 if(p==='/api/session'&&m==='GET'){const s=await row(e,u.searchParams.get('id')||'');if(!s||!cookie(r)||!await eq(s.owner,await hash(cookie(r))))return fail('NOT_FOUND',404);return json({ok:true,status:status(s,e),key:s.license,deadline:s.deadline,activation_deadline:s.issued?s.issued+900000:null,expires_at:s.activated?s.activated+duration(e):null});}
 if(p==='/api/demo'&&m==='POST'){if(e.DEMO_MODE!=='true'||r.headers.get('Origin')!==u.origin)return fail('DISABLED',403);const b=await body(r),s=await row(e,b.id||'');if(!s||!cookie(r)||!await eq(s.owner,await hash(cookie(r))))return fail('NOT_FOUND',404);await issue(e,s.id,'demo');return json({ok:true});}
 if(/^\/api\/callback\/[123]$/.test(p)&&m==='POST'){const i=p.at(-1);if(!await eq(r.headers.get('Authorization'),'Bearer '+(e['CALLBACK_'+i+'_SECRET']||'') )||!e['CALLBACK_'+i+'_SECRET'])return fail('UNAUTHORIZED',401);const b=await body(r);if(b.verified!==true||typeof b.session_id!=='string')return fail('UNVERIFIED');const s=await issue(e,b.session_id,i);return s&&s.provider===i&&s.state==='issued'?json({ok:true}):fail('INVALID_OR_EXPIRED',409);}
